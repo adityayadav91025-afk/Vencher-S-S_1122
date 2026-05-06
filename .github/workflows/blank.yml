@@ -1,0 +1,637 @@
+npx create-next-app@latest vencher-sns --typescript --tailwind --eslint --app --src-dir --import-alias "@/*"
+cd vencher-sns
+npm install prisma @prisma/client next-auth @next-auth/prisma-adapter bcryptjs jsonwebtoken @types/jsonwebtoken
+npm install -D prisma @types/bcryptjs @types/node
+npm install lucide-react class-variance-authority clsx tailwind-merge
+npm install @radix-ui/react-* shadcn-ui
+npx shadcn-ui@latest init// prisma/schema.prisma
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  phone         String?
+  role          UserRole  @default(MERCHANT)
+  isActive      Boolean   @default(true)
+  isVerified    Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Multi-tenant: Each merchant has one store
+  store         Store?
+
+  // Relations
+  accounts      Account[]
+  sessions      Session[]
+  twoFactor     TwoFactorToken?
+
+  @@map("users")
+}
+
+model Store {
+  id          String   @id @default(cuid())
+  subdomain   String   @unique
+  customDomain String?
+  name        String
+  description String?
+  logo        String?
+  favicon     String?
+  theme       Json     @default("{}")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId      String   @unique
+  products    Product[]
+  orders      Order[]
+  customers   Customer[]
+
+  @@map("stores")
+}
+
+model TwoFactorToken {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  token     String   @unique
+  expires   DateTime
+  used      Boolean  @default(false)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+enum UserRole {
+  ADMIN
+  MERCHANT
+  CUSTOMER
+}
+
+// Temporary tables for Phase 1 - will expand later
+model Product {
+  id          String   @id @default(cuid())
+  title       String
+  handle      String   @unique
+  price       Decimal
+  storeId     String
+  store       Store    @relation(fields: [storeId], references: [id])
+  createdAt   DateTime @default(now())
+}
+
+model Order {
+  id     String @id @default(cuid())
+  storeId String
+  store  Store  @relation(fields: [storeId], references: [id])
+}# .env.local
+DATABASE_URL="postgresql://username:password@localhost:5432/vencher_sns?schema=public"
+NEXTAUTH_SECRET="your-super-secret-key-here"
+NEXTAUTH_URL="http://localhost:3000"
+GOOGLE_CLIENT_ID="your-google-client-id"
+GOOGLE_CLIENT_SECRET="your-google-client-secret"
+NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME="your-cloudinary-name"
+RESEND_API_KEY="your-resend-key"// src/lib/auth.ts
+import NextAuth from "next-auth"
+import Google from "next-auth/providers/google"
+import { PrismaAdapter } from "@auth/prisma-adapter"
+import { PrismaClient } from "@prisma/client"
+
+const prisma = new PrismaClient()
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  adapter: PrismaAdapter(prisma),
+  providers: [
+    Google({
+      clientId: process.env.GOOGLE_CLIENT_ID!,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
+    }),
+  ],
+  callbacks: {
+    async jwt({ token, user }) {
+      if (user) {
+        token.role = user.role
+        token.storeId = user.storeId
+      }
+      return token
+    },
+    async session({ session, token }) {
+      if (session.user) {
+        session.user.role = token.role as string
+        session.user.storeId = token.storeId as string
+      }
+      return session
+    },
+    authorized({ auth, request: { nextUrl } }) {
+      const isLoggedIn = !!auth?.user
+      const isOnStore = nextUrl.pathname.startsWith('/store')
+      const isOnAdmin = nextUrl.pathname.startsWith('/admin')
+      const isOnDashboard = nextUrl.pathname.startsWith('/dashboard')
+
+      if (isOnAdmin) {
+        return auth?.user?.role === 'ADMIN'
+      }
+      
+      if (isOnStore && !isLoggedIn) {
+        return true
+      }
+
+      if (isOnDashboard) {
+        return isLoggedIn
+      }
+
+      return true
+    },
+  },
+  pages: {
+    signIn: '/auth/signin',
+  },
+  session: { strategy: 'jwt' },
+})// src/app/layout.tsx
+import { Inter } from 'next/font/google'
+import './globals.css'
+import { cn } from '@/lib/utils'
+import { ThemeProvider } from '@/components/theme-provider'
+import { Toaster } from '@/components/ui/sonner'
+import { CartProvider } from '@/components/cart-provider'
+import { AuthProvider } from '@/components/auth-provider'
+import { Metadata } from 'next'
+
+const inter = Inter({ subsets: ['latin'] })
+
+export const metadata: Metadata = {
+  title: 'Vencher S&S - Your Complete E-commerce Solution',
+  description: 'Build your online store with Vencher S&S - Free forever, no transaction fees',
+}
+
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode
+}) {
+  return (
+    <html lang="en" suppressHydrationWarning>
+      <body className={cn(
+        "min-h-screen bg-background font-sans antialiased",
+        inter.className
+      )}>
+        <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
+          <AuthProvider>
+            <CartProvider>
+              {children}
+              <Toaster />
+            </CartProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </body>
+    </html>
+  )
+}// src/components/theme-provider.tsx
+'use client'
+
+import * as React from "react"
+import { ThemeProvider as NextThemesProvider } from "next-themes"
+import { type ThemeProviderProps } from "next-themes/dist/types"
+
+export function ThemeProvider({ children, ...props }: ThemeProviderProps) {
+  return <NextThemesProvider {...props}>{children}</NextThemesProvider>
+}// src/lib/utils.ts
+import { type ClassValue, clsx } from "clsx"
+import { twMerge } from "tailwind-merge"
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs))
+}// src/middleware.ts
+import { NextResponse } from 'next/server'
+import type { NextRequest } from 'next/server'
+import { auth } from '@/lib/auth'
+
+export async function middleware(request: NextRequest) {
+  const session = await auth()
+  const pathname = request.nextUrl.pathname
+
+  // Store subdomain routing
+  const hostname = request.headers.get('host') || ''
+  const subdomain = hostname.split('.')[0]
+
+  if (subdomain !== 'localhost' && hostname !== 'venchersns.com') {
+    // Store-specific routing
+    const storeUrl = `https://${hostname}`
+    request.nextUrl.searchParams.set('store', subdomain)
+  }
+
+  // Auth checks
+  if (pathname.startsWith('/dashboard') && !session?.user) {
+    return NextResponse.redirect(new URL('/auth/signin', request.url))
+  }
+
+  if (pathname.startsWith('/admin') && session?.user?.role !== 'ADMIN') {
+    return NextResponse.redirect(new URL('/', request.url))
+  }
+
+  return NextResponse.next({
+    request: {
+      headers: new Headers(request.headers)
+    }
+  })
+}
+
+export const config = {
+  matcher: ['/((?!api|_next/static|_next/image|favicon.ico).*)']
+}// src/components/header.tsx
+'use client'
+
+import Link from 'next/link'
+import { Button } from '@/components/ui/button'
+import { UserButton, useUser } from '@clerk/nextjs' // Using Clerk for simplicity in demo
+import { ShoppingCart, Menu, Sun, Moon } from 'lucide-react'
+import { useTheme } from 'next-themes'
+import { useState } from 'react'
+
+export function Header() {
+  const { theme, setTheme } = useTheme()
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+
+  return (
+    <header className="sticky top-0 z-50 w-full border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
+      <div className="container flex h-14 items-center">
+        <Link href="/" className="mr-4 hidden md:flex">
+          <h1 className="font-bold text-2xl bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
+            Vencher S&S
+          </h1>
+          <span className="sr-only">Home</span>
+        </Link>
+
+        <Link href="/" className="mr-6 flex md:hidden">
+          <h1 className="font-bold text-xl bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
+            VS
+          </h1>
+        </Link>
+
+        <div className="flex flex-1 items-center justify-center space-x-2 md:justify-end">
+          <nav className="hidden md:flex items-center space-x-6 text-sm font-medium">
+            <Link href="/features" className="transition-colors hover:text-foreground/80">
+              Features
+            </Link>
+            <Link href="/pricing" className="transition-colors hover:text-foreground/80">
+              Pricing
+            </Link>
+            <Link href="/docs" className="transition-colors hover:text-foreground/80">
+              Docs
+            </Link>
+          </nav>
+        </div>
+
+        <div className="flex w-full items-center justify-end space-x-2 md:w-auto md:justify-start">
+          <Button variant="ghost" size="sm" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            {theme === 'dark' ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
+          </Button>
+          
+          <Link href="/cart" className="relative">
+            <ShoppingCart className="h-5 w-5" />
+            <span className="absolute -top-1 -right-1 h-4 w-4 rounded-full bg-red-500 text-xs text-white">
+              3
+            </span>
+          </Link>
+
+          <UserButton afterSignOutUrl="/" />
+        </div>
+      </div>
+    </header>
+  )
+}// src/app/auth/signin/page.tsx
+'use client'
+
+import { signIn, getSession } from 'next-auth/react'
+import { useSearchParams, useRouter } from 'next/navigation'
+import { useEffect, useState } from 'react'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Loader2, Mail, Phone, Google } from 'lucide-react'
+import Link from 'next/link'
+
+export default function SignIn() {
+  const [email, setEmail] = useState('')
+  const [loading, setLoading] = useState(false)
+  const router = useRouter()
+  const searchParams = useSearchParams()
+
+  useEffect(() => {
+    getSession().then((session) => {
+      if (session) {
+        router.push('/dashboard')
+      }
+    })
+  }, [router])
+
+  const handleEmailSignIn = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setLoading(true)
+    // Implement email OTP flow
+    setLoading(false)
+  }
+
+  return (
+    <div className="container mx-auto flex min-h-[calc(100vh-4rem)] w-full items-center justify-center p-8">
+      <Card className="mx-auto max-w-md">
+        <CardHeader>
+          <CardTitle className="text-2xl font-bold text-center bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
+            Welcome to Vencher S&S
+          </CardTitle>
+          <CardDescription>
+            Sign in to your merchant dashboard or customer account
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <Button 
+            onClick={() => signIn('google', { callbackUrl: '/dashboard' })}
+            className="w-full"
+            disabled={loading}
+          >
+            <Google className="mr-2 h-4 w-4" />
+            Continue with Google
+          </Button>
+
+          <div className="relative">
+            <div className="absolute inset-0 flex items-center">
+              <span className="w-full border-t" />
+            </div>
+            <div className="relative flex justify-center text-xs uppercase">
+              <span className="bg-background px-2 text-muted-foreground">
+                Or continue with
+              </span>
+            </div>
+          </div>
+
+          <form onSubmit={handleEmailSignIn} className="space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="email">Email</Label>
+              <Input
+                id="email"
+                type="email"
+                placeholder="your@email.com"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </div>
+            <Button className="w-full" type="submit" disabled={loading}>
+              {loading ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Sending OTP...
+                </>
+              ) : (
+                <>
+                  <Mail className="mr-2 h-4 w-4" />
+                  Continue with Email
+                </>
+              )}
+            </Button>
+          </form>
+
+          <div className="text-center text-sm">
+            <Link href="/auth/signup" className="text-blue-600 hover:underline">
+              Don&apos;t have an account? Sign up
+            </Link>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  )
+}// src/app/dashboard/layout.tsx
+import { redirect } from 'next/navigation'
+import { auth } from '@/lib/auth'
+
+export default async function DashboardLayout({
+  children,
+}: {
+  children: React.ReactNode
+}) {
+  const session = await auth()
+  
+  if (!session?.user) {
+    redirect('/auth/signin')
+  }
+
+  const role = session.user.role as string
+
+  return (
+    <div className="min-h-screen bg-background">
+      {/* Role-based dashboard */}
+      {children}
+    </div>
+  )
+}// src/app/dashboard/page.tsx
+import { auth } from '@/lib/auth'
+import { redirect } from 'next/navigation'
+import { DashboardHero } from '@/components/dashboard-hero'
+
+export default async function DashboardPage() {
+  const session = await auth()
+  
+  if (!session?.user) {
+    redirect('/auth/signin')
+  }
+
+  const role = session.user.role as string
+
+  return (
+    <div className="container mx-auto p-6">
+      <DashboardHero role={role} />
+    </div>
+  )
+}// src/components/dashboard-hero.tsx
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import Link from 'next/link'
+import { ArrowRight, Store, Package, Users, BarChart3 } from 'lucide-react'
+
+interface DashboardHeroProps {
+  role: string
+}
+
+export function DashboardHero({ role }: DashboardHeroProps) {
+  const stats = {
+    ADMIN: [
+      { label: 'Total Merchants', value: '1,234', href: '/admin/merchants' },
+      { label: 'Total GMV', value: '$2.4M', href: '/admin/analytics' },
+      { label: 'Active Stores', value: '1,102', href: '/admin/stores' },
+    ],
+    MERCHANT: [
+      { label: 'Today Sales', value: '$1,234', href: '/dashboard/orders' },
+      { label: 'Total Orders', value: '456', href: '/dashboard/orders' },
+      { label: 'Products', value: '89', href: '/dashboard/products' },
+    ],
+    CUSTOMER: [
+      { label: 'Total Orders', value: '12', href: '/orders' },
+      { label: 'Pending', value: '2', href: '/orders' },
+      { label: 'Points', value: '1,250', href: '/rewards' },
+    ]
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">
+            Welcome back, {role === 'MERCHANT' ? 'Store Owner' : role === 'ADMIN' ? 'Admin' : 'Customer'}
+          </h1>
+          <p className="text-muted-foreground">
+            {role === 'MERCHANT' && 'Manage your Vencher S&S store'}
+            {role === 'ADMIN' && 'Platform analytics & merchant management'}
+            {role === 'CUSTOMER' && 'Your orders and account'}
+          </p>
+        </div>
+        
+        {role === 'MERCHANT' && (
+          <Button size="lg" asChild>
+            <Link href="/dashboard/store-builder">
+              <Store className="mr-2 h-4 w-4" />
+              Go to Store Builder
+            </Link>
+          </Button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        {stats[role as keyof typeof stats].map((stat, index) => (
+          <Card key={index}>
+            <CardContent className="p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-3xl font-bold">{stat.value}</p>
+                  <p className="text-sm text-muted-foreground mt-1">{stat.label}</p>
+                </div>
+                <Link href={stat.href} className="p-2 hover:bg-muted rounded-lg">
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+              </div>
+            </CardContent>
+          </Card>
+        ))}
+      </div>
+    </div>
+  )
+}npx prisma db push
+npm run dev// Update prisma/schema.prisma - Add these models
+model Theme {
+  id          String   @id @default(cuid())
+  name        String
+  previewUrl  String
+  config      Json     @default("{}")
+  isActive    Boolean  @default(false)
+  category    String   // "minimal", "modern", "elegant", etc.
+  createdAt   DateTime @default(now())
+
+  @@unique([name, category])
+  @@map("themes")
+}
+
+model StoreSection {
+  id          String   @id @default(cuid())
+  storeId     String
+  type        SectionType
+  settings    Json
+  order       Int
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  store Store @relation(fields: [storeId], references: [id], onDelete: Cascade)
+}
+
+enum SectionType {
+  HERO_BANNER
+  FEATURED_PRODUCTS
+  TESTIMONIALS
+  NEWSLETTER
+  ANNOUNCEMENT_BAR
+  CATEGORIES
+  INSTAGRAM_FEED
+}npx prisma db push// src/components/store-builder/builder-canvas.tsx
+'use client'
+
+import { DndContext, closestCenter, KeyboardSensor, PointerSensor, useSensor, useSensors } from '@dnd-kit/core'
+import { arrayMove, SortableContext, sortableKeyboardCoordinates, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { useState } from 'react'
+import { StoreSection } from '@prisma/client'
+import { BuilderSection } from './builder-section'
+import { SectionSidebar } from './section-sidebar'
+
+interface BuilderCanvasProps {
+  sections: StoreSection[]
+}
+
+export function BuilderCanvas({ sections }: BuilderCanvasProps) {
+  const [activeSections, setActiveSections] = useState(sections)
+  const sensors = useSensors(
+    useSensor(PointerSensor),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
+    })
+  )
+
+  function handleDragEnd(event: any) {
+    const { active, over } = event
+
+    if (active.id !== over.id) {
+      setActiveSections((items) => {
+        const oldIndex = items.findIndex((i) => i.id === active.id)
+        const newIndex = items.findIndex((i) => i.id === over.id)
+
+        return arrayMove(items, oldIndex, newIndex)
+      })
+    }
+  }
+
+  return (
+    <DndContext
+      sensors={sensors}
+      collisionDetection={closestCenter}
+      onDragEnd={handleDragEnd}
+    >
+      <div className="flex h-screen">
+        {/* Preview Canvas */}
+        <div className="flex-1 border-r bg-muted/40 p-8 overflow-auto">
+          <SortableContext
+            items={activeSections.map(s => s.id)}
+            strategy={verticalListSortingStrategy}
+          >
+            <div className="max-w-6xl mx-auto space-y-8">
